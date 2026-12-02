@@ -116,17 +116,15 @@ func TestDeviceMapperCloseSuite(t *testing.T) {
 	dm := &fakeDeviceMapper{}
 
 	suite.Run(t, &DeviceMapperCloseSuite{
-		dm: dm,
-		DefaultSuite: ctest.DefaultSuite{
-			Timeout: 5 * time.Second,
-			AfterSetup: func(suite *ctest.DefaultSuite) {
-				dm.reset()
+		dm:      dm,
+		Timeout: 5 * time.Second,
+		AfterSetup: func(suite *ctest.DefaultSuite) {
+			dm.reset()
 
-				suite.Require().NoError(suite.Runtime().RegisterController(&blockctrls.DeviceMapperCloseController{
-					NewControl:    func() (blockctrls.DeviceMapperControl, error) { return dm, nil },
-					RetryInterval: 50 * time.Millisecond,
-				}))
-			},
+			suite.Require().NoError(suite.Runtime().RegisterController(&blockctrls.DeviceMapperCloseController{
+				NewControl:    func() (blockctrls.DeviceMapperControl, error) { return dm, nil },
+				RetryInterval: 50 * time.Millisecond,
+			}))
 		},
 	})
 }
@@ -233,6 +231,35 @@ func (suite *DeviceMapperCloseSuite) TestWaitsForStackedVolume() {
 
 	suite.assertFinalizer("r-lvm", false)
 	suite.Assert().Contains(suite.dm.removedDevices(), "dm-name-dm-2")
+}
+
+func (suite *DeviceMapperCloseSuite) TestRemovesPartitionMapsOfOpenedDevice() {
+	// an encrypted disk volume (vdb -> dm-0) which is partitioned itself (dm-1, dm-2), with one partition used as a volume
+	suite.createDevice("vdb", block.DeviceTypeDisk, "")
+	suite.createDevice("dm-0", block.DeviceTypeDisk, "", "vdb")
+	suite.createDevice("dm-1", block.DeviceTypePartition, "dm-0")
+	suite.createDevice("dm-2", block.DeviceTypePartition, "dm-0")
+
+	diskVolume := suite.createVolumeStatus("r-disk", block.VolumeTypeDisk, "/dev/vdb", "/dev/dm-0")
+	partVolume := suite.createVolumeStatus("u-part", block.VolumeTypePartition, "/dev/dm-2", "/dev/dm-2")
+
+	suite.assertFinalizer("r-disk", true)
+	suite.teardown(diskVolume)
+
+	time.Sleep(200 * time.Millisecond)
+
+	// the partition map is still used by an open volume
+	suite.assertFinalizer("r-disk", true)
+	suite.Assert().Empty(suite.dm.removedDevices())
+
+	suite.teardown(partVolume)
+	suite.assertFinalizer("u-part", false)
+	suite.Destroy(partVolume)
+
+	suite.assertFinalizer("r-disk", false)
+
+	// both partition maps are gone, the opened device itself is left to the volume manager
+	suite.Assert().ElementsMatch([]string{"dm-name-dm-1", "dm-name-dm-2"}, suite.dm.removedDevices())
 }
 
 func (suite *DeviceMapperCloseSuite) TestRetriesBusyDevice() {

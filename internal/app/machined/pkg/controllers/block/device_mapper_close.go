@@ -34,6 +34,10 @@ type DeviceMapperControl interface {
 // (e.g. LVM logical volumes on an encrypted raw volume), so that the volume can be closed.
 //
 // It holds a finalizer on every volume backed by a block device, and releases it once nothing is stacked on the volume.
+//
+// This includes the device-mapper partition maps of the volume's device: unlike the partitions of a regular disk,
+// which the kernel drops together with the disk, they are device-mapper devices of their own and hold the device open.
+// The volume manager relies on this controller to remove them before closing the volume.
 type DeviceMapperCloseController struct {
 	V1Alpha1Mode machineruntime.Mode
 
@@ -129,50 +133,73 @@ func (ctrl *DeviceMapperCloseController) reconcile(ctx context.Context, r contro
 	shouldRetry := false
 
 	for volumeStatus := range volumeStatuses.All() {
-		switch volumeStatus.TypedSpec().Type {
-		case block.VolumeTypeDisk, block.VolumeTypePartition:
-		case block.VolumeTypeTmpfs, block.VolumeTypeDirectory, block.VolumeTypeSymlink, block.VolumeTypeOverlay, block.VolumeTypeExternal:
-			continue
+		blocked, err := ctrl.reconcileVolume(ctx, r, logger, graph, volumeStatus)
+		if err != nil {
+			return false, err
 		}
 
-		hasFinalizer := volumeStatus.Metadata().Finalizers().Has(ctrl.Name())
-
-		if volumeStatus.Metadata().Phase() == resource.PhaseRunning {
-			if !hasFinalizer {
-				if err = r.AddFinalizer(ctx, volumeStatus.Metadata(), ctrl.Name()); err != nil {
-					return false, fmt.Errorf("error adding finalizer to volume status %q: %w", volumeStatus.Metadata().ID(), err)
-				}
-			}
-
-			continue
-		}
-
-		if !hasFinalizer {
-			continue
-		}
-
-		volumeID := volumeStatus.Metadata().ID()
-
-		if err = ctrl.closeHolders(logger, graph, volumeStatus); err != nil {
-			if ctrl.lastBlocked[volumeID] != err.Error() {
-				logger.Info("waiting for the devices stacked on the volume to be closed", zap.String("volume", volumeID), zap.Error(err))
-
-				ctrl.lastBlocked[volumeID] = err.Error()
-			}
-
-			shouldRetry = true
-
-			continue
-		}
-
-		delete(ctrl.lastBlocked, volumeID)
-
-		if err = r.RemoveFinalizer(ctx, volumeStatus.Metadata(), ctrl.Name()); err != nil {
-			return false, fmt.Errorf("error removing finalizer from volume status %q: %w", volumeID, err)
-		}
+		shouldRetry = shouldRetry || blocked
 	}
 
 	return shouldRetry, nil
+}
+
+// reconcileVolume holds the finalizer on a running volume backed by a block device, and releases it on teardown.
+//
+// It returns true if the volume is being torn down, but something is still stacked on it.
+func (ctrl *DeviceMapperCloseController) reconcileVolume(
+	ctx context.Context, r controller.Runtime, logger *zap.Logger, graph *deviceGraph, volumeStatus *block.VolumeStatus,
+) (bool, error) {
+	switch volumeStatus.TypedSpec().Type {
+	case block.VolumeTypeDisk, block.VolumeTypePartition:
+	case block.VolumeTypeTmpfs, block.VolumeTypeDirectory, block.VolumeTypeSymlink, block.VolumeTypeOverlay, block.VolumeTypeExternal:
+		return false, nil
+	}
+
+	hasFinalizer := volumeStatus.Metadata().Finalizers().Has(ctrl.Name())
+
+	if volumeStatus.Metadata().Phase() == resource.PhaseRunning {
+		if !hasFinalizer {
+			if err := r.AddFinalizer(ctx, volumeStatus.Metadata(), ctrl.Name()); err != nil {
+				return false, fmt.Errorf("error adding finalizer to volume status %q: %w", volumeStatus.Metadata().ID(), err)
+			}
+		}
+
+		return false, nil
+	}
+
+	if !hasFinalizer {
+		return false, nil
+	}
+
+	return ctrl.releaseVolume(ctx, r, logger, graph, volumeStatus)
+}
+
+// releaseVolume closes the devices stacked on a volume being torn down, and removes the finalizer once they are gone.
+//
+// It returns true if something is still stacked on the volume, and the release should be retried.
+func (ctrl *DeviceMapperCloseController) releaseVolume(
+	ctx context.Context, r controller.Runtime, logger *zap.Logger, graph *deviceGraph, volumeStatus *block.VolumeStatus,
+) (bool, error) {
+	volumeID := volumeStatus.Metadata().ID()
+
+	if err := ctrl.closeHolders(logger, graph, volumeStatus); err != nil {
+		if ctrl.lastBlocked[volumeID] != err.Error() {
+			logger.Info("waiting for the devices stacked on the volume to be closed", zap.String("volume", volumeID), zap.Error(err))
+
+			ctrl.lastBlocked[volumeID] = err.Error()
+		}
+
+		return true, nil
+	}
+
+	delete(ctrl.lastBlocked, volumeID)
+
+	if err := r.RemoveFinalizer(ctx, volumeStatus.Metadata(), ctrl.Name()); err != nil {
+		return false, fmt.Errorf("error removing finalizer from volume status %q: %w", volumeID, err)
+	}
+
+	return false, nil
 }
 
 // closeHolders removes all device-mapper devices stacked on the device of the volume, topmost first.
@@ -196,15 +223,9 @@ func (ctrl *DeviceMapperCloseController) closeHolders(logger *zap.Logger, graph 
 
 	defer control.Close() //nolint:errcheck
 
-	dmDevices, err := control.ListDevices()
+	namesByDevNo, err := deviceMapperNames(control)
 	if err != nil {
 		return err
-	}
-
-	namesByDevNo := make(map[uint64]string, len(dmDevices))
-
-	for _, dmDevice := range dmDevices {
-		namesByDevNo[dmDevice.DevNo] = dmDevice.Name
 	}
 
 	for _, id := range order {
@@ -228,6 +249,22 @@ func (ctrl *DeviceMapperCloseController) closeHolders(logger *zap.Logger, graph 
 	}
 
 	return nil
+}
+
+// deviceMapperNames returns the names of the device-mapper devices by their device numbers.
+func deviceMapperNames(control DeviceMapperControl) (map[uint64]string, error) {
+	dmDevices, err := control.ListDevices()
+	if err != nil {
+		return nil, err
+	}
+
+	namesByDevNo := make(map[uint64]string, len(dmDevices))
+
+	for _, dmDevice := range dmDevices {
+		namesByDevNo[dmDevice.DevNo] = dmDevice.Name
+	}
+
+	return namesByDevNo, nil
 }
 
 // deviceGraph tracks which block devices are stacked on top of each other.
