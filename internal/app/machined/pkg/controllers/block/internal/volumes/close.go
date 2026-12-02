@@ -7,10 +7,8 @@ package volumes
 import (
 	"context"
 	"fmt"
-	"os"
 
 	"github.com/siderolabs/gen/xerrors"
-	blockdev "github.com/siderolabs/go-blockdevice/v2/block"
 	"go.uber.org/zap"
 
 	"github.com/siderolabs/talos/internal/pkg/encryption"
@@ -55,12 +53,9 @@ func CloseWithHandler(ctx context.Context, logger *zap.Logger, volumeContext Man
 
 	mappedName := handler.Name() + "-" + volumeContext.Cfg.Metadata().ID()
 
-	// partition maps stacked on the decrypted device hold it open, so they have to go first: the
-	// kernel drops the partitions of a regular disk together with the disk, but the partitions of a
-	// device-mapper disk are device-mapper devices of their own, which stay until they are removed
-	if err := removePartitionMaps(volumeContext.Status.MountLocation); err != nil {
-		return xerrors.NewTaggedf[Retryable]("error removing the partition maps of %q: %w", volumeContext.Status.MountLocation, err)
-	}
+	// anything stacked on the decrypted device (partition maps, LVM logical volumes) holds it open;
+	// DeviceMapperCloseController removes it before releasing its finalizer on the volume status,
+	// so by the time the volume is closed, nothing is stacked on it anymore
 
 	if err := handler.Close(ctx, mappedName); err != nil {
 		return xerrors.NewTaggedf[Retryable]("error closing encrypted volume mapped to %q: %w", mappedName, err)
@@ -71,27 +66,4 @@ func CloseWithHandler(ctx context.Context, logger *zap.Logger, volumeContext Man
 	logger.Info("encrypted volume closed", zap.String("name", mappedName))
 
 	return nil
-}
-
-// removePartitionMaps removes the device-mapper partition maps of the device, if it has any.
-//
-// It does nothing for a device which is not device-mapper, and nothing for a device which is gone
-// already, taking its maps with it.
-func removePartitionMaps(devPath string) error {
-	if devPath == "" {
-		return nil
-	}
-
-	dev, err := blockdev.NewFromPath(devPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-
-		return err
-	}
-
-	defer dev.Close() //nolint:errcheck
-
-	return dev.SyncPartitionMaps(nil)
 }
