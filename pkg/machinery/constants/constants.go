@@ -1350,7 +1350,7 @@ const (
 	// KubeNetworkPoliciesVersion is the version of kube-network-policies when network policies are enabled for flannel.
 	//
 	// renovate: datasource=docker depName=registry.k8s.io/networking/kube-network-policies
-	KubeNetworkPoliciesVersion = "v1.1.3"
+	KubeNetworkPoliciesVersion = "fix452-a137ba3ab"
 
 	// PlatformMetal is the name of the metal platform.
 	PlatformMetal = "metal"
