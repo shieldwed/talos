@@ -46,7 +46,7 @@ func Flannel() name.Tag {
 //
 // It is not configurable, so it never depends on the machine configuration.
 func KubeNetworkPolicies() name.Tag {
-	return mustParseTag(fmt.Sprintf("registry.k8s.io/networking/kube-network-policies:%s", constants.KubeNetworkPoliciesVersion))
+	return mustParseTag(fmt.Sprintf("ghcr.io/shieldwed/kube-network-policies:%s", constants.KubeNetworkPoliciesVersion))
 }
 
 // List returns default image versions.
